@@ -30,7 +30,7 @@
 +	u8 res = 1;
  
 -		res = 1;
--		while (seconds > period && res < 255) {
+-		while (seconds > period && res < MAX_TCP_SYNCNT) {
 -			res++;
 -			timeout <<= 1;
 -			if (timeout > rto_max)
@@ -39,7 +39,7 @@
 -		}
 +	if (seconds <= 0)
 +		return 0;
-+	while (period < (u64)seconds * HZ && res < U8_MAX) {
++	while (period < (u64)seconds * HZ && res < MAX_TCP_SYNCNT) {
 +		res++;
 +		timeout = min(timeout * 2, rto_max);
 +		period += timeout;
