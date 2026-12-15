@@ -36,8 +36,8 @@ curl -L https://github.com/eebssk1/aio_tc_build/releases/latest/download/x86_64-
 mv x86_64-linux-gnu_l /opt/newcc_l
 chown -R root:root /opt/newcc_l
 else
-curl -L https://github.com/eebssk1/aio_tc_build/releases/download/20261124_llvm/llvm_23.1.6.tar.bz2 | tar --bz -xf -
-mv llvm-* /opt/newclang
+curl -L https://github.com/eebssk1/aio_tc_build/releases/download/20261210_llvm/LLVM-23.1.7-Linux-x64-SBr-HWt-RT6.tb2 | tar --bz -xf -
+mv LLVM-* /opt/newclang
 chown -R root:root /opt/newclang
 fi
 
