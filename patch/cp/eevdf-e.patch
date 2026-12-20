@@ -80,7 +80,7 @@
  {
  	int en_flags = ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK;
  
-@@ -3837,6 +3837,9 @@
+@@ -3879,6 +3879,9 @@
  
  	if (wake_flags & WF_RQ_SELECTED)
  		en_flags |= ENQUEUE_RQ_SELECTED;
@@ -89,7 +89,7 @@
 +		en_flags |= ENQUEUE_SLEEP_TIMEOUT;
  	if (wake_flags & WF_MIGRATED)
  		en_flags |= ENQUEUE_MIGRATED;
- 	else if (p->in_iowait) {
+ 
 @@ -3885,7 +3888,7 @@
   * Returns: %true when the wakeup is done,
   *          %false otherwise.
@@ -314,22 +314,22 @@
  	se->vruntime = vruntime - lag;
  
  	if (update_zero)
-@@ -8135,7 +8171,7 @@
+@@ -8124,7 +8160,7 @@
  }
  
  static void
--requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
-+requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int timeout_flag)
+-requeue_delayed_task(struct cfs_rq *cfs_rq, struct sched_entity *se)
++requeue_delayed_task(struct cfs_rq *cfs_rq, struct sched_entity *se, int timeout_flag)
  {
  	/*
  	 * se->sched_delayed should imply: se->on_rq == 1.
-@@ -8145,17 +8181,22 @@
+@@ -8134,17 +8170,22 @@
  	WARN_ON_ONCE(!se->sched_delayed);
  	WARN_ON_ONCE(!se->on_rq);
  
 +	/* This path can place before the usual PELT update. */
 +	if (timeout_flag)
-+		update_load_avg(cfs_rq, se, 0);
++		update_load_avg(cfs_rq_of(se), se, 0);
 +
  	if (update_entity_lag(cfs_rq, se)) {
  		cfs_rq->h_nr_queued--;
@@ -342,13 +342,13 @@
  		cfs_rq->h_nr_queued++;
  	}
  
--	update_load_avg(cfs_rq, se, 0);
+-	update_load_avg(cfs_rq_of(se), se, 0);
 +	if (!timeout_flag)
-+		update_load_avg(cfs_rq, se, 0);
++		update_load_avg(cfs_rq_of(se), se, 0);
  	clear_delayed(se);
  }
  
-@@ -8225,6 +8266,12 @@
+@@ -8217,6 +8258,12 @@
  	if (task_is_throttled(p) && enqueue_throttled_task(p))
  		return;
  
@@ -361,23 +361,14 @@
  	/*
  	 * The code below (indirectly) updates schedutil which looks at
  	 * the cfs_rq utilization to select a frequency.
-@@ -8237,7 +8284,7 @@
+@@ -8229,7 +8276,7 @@
  	update_curr_eevdf(cfs_rq);
  
  	if (flags & ENQUEUE_DELAYED) {
--		requeue_delayed_entity(cfs_rq, se);
-+		requeue_delayed_entity(cfs_rq, se, flags & ENQUEUE_SLEEP_TIMEOUT);
+-		requeue_delayed_task(cfs_rq, se);
++		requeue_delayed_task(cfs_rq, se, flags & ENQUEUE_SLEEP_TIMEOUT);
  		return;
  	}
- 
-@@ -8257,7 +8304,7 @@
- 		place_entity(cfs_rq, se, flags);
- 
- 	if (se->on_rq && se->sched_delayed)
--		requeue_delayed_entity(cfs_rq, se);
-+		requeue_delayed_entity(cfs_rq, se, 0);
- 
- 	weight = enqueue_hierarchy(p, flags);
  
 --- a/kernel/sched/pelt.c
 +++ b/kernel/sched/pelt.c
