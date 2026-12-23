@@ -1,6 +1,6 @@
 --- a/net/ipv4/tcp_bbr.c       2025-08-28 17:37:45.780881965 +0000
 +++ b/net/ipv4/tcp_bbr.c       2025-08-28 17:37:26.387883265 +0000
-@@ -125,10 +125,10 @@
+@@ -125,10 +125,11 @@
  	u32	pacing_gain:10,	/* current gain for setting pacing rate */
  		cwnd_gain:10,	/* current gain for setting cwnd */
  		full_bw_reached:1,   /* reached full bw in Startup? */
@@ -9,11 +9,12 @@
  		cycle_idx:2,	/* current index in pacing_gain cycle array */
  		has_seen_rtt:1, /* have we seen an RTT sample yet? */
 -		unused_2:6;
-+		unused_2:5;
++		low_rtt:1,	/* cached SRTT class for pacing gains */
++		unused_2:4;
  	u32	prior_cwnd;	/* prior cwnd upon entering loss recovery */
  	u32	full_bw;	/* recent bw, to estimate if pipe is full */
  
-@@ -140,10 +140,9 @@
+@@ -140,10 +141,9 @@
  		extra_acked_win_idx:1,	/* current index in extra_acked array */
  	/* BBR v3 state: */
  		full_bw_now:1,		/* recently reached full bw plateau? */
@@ -26,7 +27,7 @@
  	u32	loss_round_delivered; /* scb->tx.delivered ending loss round */
  	u32	undo_bw_lo;	     /* bw_lo before latest losses */
  	u32	undo_inflight_lo;    /* inflight_lo before latest losses */
-@@ -181,16 +181,16 @@
+@@ -182,16 +182,16 @@
  };
  
  /* Window length of min_rtt filter (in sec): */
@@ -47,12 +48,25 @@
  
  /* Use min_rtt to help adapt TSO burst size, with smaller min_rtt resulting
   * in bigger TSO bursts. We cut the RTT-based allowance in half
-@@ -212,21 +212,21 @@
+@@ -208,27 +208,36 @@
+  */
+ static const int bbr_pacing_margin_percent = 1;
+ 
+-/* We use a startup_pacing_gain of 4*ln(2) because it's the smallest value
++/* Pairs are { normal, low SRTT }. Keep half the excess over the v3 gain,
++ * rounded down. Use v3 as the floor even for DOWN, which must still drain.
++ */
++#define BBR_PACING_GAINS(gain, base) \
++	{ (gain), (gain) > (base) ? ((gain) + (base)) / 2 : (base) }
++
++/* BBRv3 uses a startup_pacing_gain of 4*ln(2) because it's the smallest value
+  * that will allow a smoothly increasing pacing rate that will double each RTT
   * and send the same number of packets per RTT that an un-paced, slow-starting
   * Reno or CUBIC flow would:
   */
 -static const int bbr_startup_pacing_gain = BBR_UNIT * 277 / 100 + 1;
-+static const int bbr_startup_pacing_gain = BBR_UNIT * 305 / 100 + 1;
++static const int bbr_startup_pacing_gain[] =
++	BBR_PACING_GAINS(BBR_UNIT * 305 / 100 + 1, BBR_UNIT * 277 / 100 + 1);
  /* The gain for deriving startup cwnd: */
 -static const int bbr_startup_cwnd_gain = BBR_UNIT * 2;
 +static const int bbr_startup_cwnd_gain = BBR_UNIT * 28 / 10;
@@ -65,19 +79,23 @@
 -static const int bbr_cwnd_gain  = BBR_UNIT * 2;
 +static const int bbr_cwnd_gain  = BBR_UNIT * 26 / 10;
  /* The pacing_gain values for the PROBE_BW gain cycle, to discover/share bw: */
- static const int bbr_pacing_gain[] = {
+-static const int bbr_pacing_gain[] = {
 -	BBR_UNIT * 5 / 4,	/* UP: probe for more available bw */
 -	BBR_UNIT * 91 / 100,	/* DOWN: drain queue and/or yield bw */
 -	BBR_UNIT,		/* CRUISE: try to use pipe w/ some headroom */
 -	BBR_UNIT,		/* REFILL: refill pipe to estimated 100% */
-+	BBR_UNIT * 3,	/* UP: probe for more available bw */
-+	BBR_UNIT * 9 / 10,	/* DOWN: drain queue and/or yield bw */
-+	BBR_UNIT * 23 / 20,		/* CRUISE: try to use pipe w/ some headroom */
-+	BBR_UNIT * 13 / 10,		/* REFILL: refill pipe to estimated 100% */
++static const int bbr_pacing_gain[][2] = {
++	BBR_PACING_GAINS(BBR_UNIT * 3, BBR_UNIT * 5 / 4),	/* UP */
++	BBR_PACING_GAINS(BBR_UNIT * 9 / 10, BBR_UNIT * 91 / 100), /* DOWN */
++	BBR_PACING_GAINS(BBR_UNIT * 23 / 20, BBR_UNIT),		/* CRUISE */
++	BBR_PACING_GAINS(BBR_UNIT * 13 / 10, BBR_UNIT),		/* REFILL */
  };
++#undef BBR_PACING_GAINS
++
  enum bbr_pacing_gain_phase {
  	BBR_BW_PROBE_UP		= 0,  /* push up inflight to probe for bw/vol */
-@@ -235,26 +235,30 @@
+ 	BBR_BW_PROBE_DOWN	= 1,  /* drain excess inflight from the queue */
+@@ -236,26 +245,30 @@
  	BBR_BW_PROBE_REFILL	= 3,  /* refill the pipe again to 100% */
  };
  
@@ -113,7 +131,7 @@
  
  /* Flags to control BBR ECN-related behavior... */
  
-@@ -264,30 +268,30 @@
+@@ -265,30 +278,30 @@
  /* Max RTT (in usec) at which to use sender-side ECN logic.
   * Disabled when 0 (ECN allowed at any RTT).
   */
@@ -150,7 +168,7 @@
  
  /* If non-zero, if in a cycle with no losses but some ECN marks, after ECN
   * clears then make the first round's increment to inflight_hi the following
-@@ -296,7 +300,7 @@
+@@ -297,7 +310,7 @@
  static const u32 bbr_ecn_reprobe_gain = BBR_UNIT * 1 / 2;
  
  /* Estimate bw probing has gone too far if loss rate exceeds this level. */
@@ -159,7 +177,7 @@
  
  /* Slow down for a packet loss recovered by TLP? */
  static const bool bbr_loss_probe_recovery = true;
-@@ -305,22 +309,22 @@
+@@ -306,22 +319,22 @@
   * and loss rate is higher than bbr_loss_thresh.
   * Disabled if 0.
   */
@@ -186,7 +204,7 @@
  
  /* Max number of packet-timed rounds to wait before probing for bandwidth.  If
   * we want to tolerate 1% random loss per round, and not have this cut our
-@@ -329,26 +333,26 @@
+@@ -330,26 +343,26 @@
   * We aim to be fair with Reno/CUBIC up to a BDP of at least:
   *  BDP = 25Mbps * .030sec /(1514bytes) = 61.9 packets
   */
@@ -218,15 +236,59 @@
  
  static u32 bbr_max_bw(const struct sock *sk);
  static u32 bbr_bw(const struct sock *sk);
-@@ -469,10 +473,17 @@
+@@ -442,6 +455,20 @@
+ 	return rate;
+ }
+ 
++/* TCP stores SRTT in eighths of a usec. Enter below 35 ms, leave at 40 ms.
++ * Cache the result at the first sample and each packet-timed round.
++ */
++static void bbr_update_low_rtt(struct bbr *bbr, u32 srtt_us)
++{
++	u32 threshold = (bbr->low_rtt ? 40 : 35) * USEC_PER_MSEC * 8;
++	bool low_rtt = srtt_us && srtt_us < threshold;
++
++	if (bbr->low_rtt != low_rtt) {
++		bbr->low_rtt = low_rtt;
++		bbr->try_fast_path = 0;  /* refresh gains on this ACK */
++	}
++}
++
+ /* Initialize pacing rate to: startup_pacing_gain * init_cwnd / RTT. */
+ static void bbr_init_pacing_rate_from_rtt(struct sock *sk)
+ {
+@@ -449,8 +476,10 @@
+ 	struct bbr *bbr = inet_csk_ca(sk);
+ 	u64 bw;
+ 	u32 rtt_us;
++	int gain;
+ 
+ 	if (tp->srtt_us) {		/* any RTT sample yet? */
++		bbr_update_low_rtt(bbr, tp->srtt_us);
+ 		rtt_us = max(tp->srtt_us >> 3, 1U);
+ 		bbr->has_seen_rtt = 1;
+ 	} else {			 /* no RTT sample yet */
+@@ -458,9 +487,8 @@
+ 	}
+ 	bw = (u64)tcp_snd_cwnd(tp) * BW_UNIT;
+ 	do_div(bw, rtt_us);
+-	WRITE_ONCE(sk->sk_pacing_rate,
+-		   bbr_bw_to_pacing_rate(sk, bw,
+-					 bbr_param(sk, startup_pacing_gain)));
++	gain = bbr_param(sk, startup_pacing_gain)[bbr->low_rtt];
++	WRITE_ONCE(sk->sk_pacing_rate, bbr_bw_to_pacing_rate(sk, bw, gain));
+ }
+ 
+ /* Pace using current bw estimate and a gain factor. */
+@@ -470,10 +498,15 @@
  	struct bbr *bbr = inet_csk_ca(sk);
  	unsigned long rate = bbr_bw_to_pacing_rate(sk, bw, gain);
  
+-	if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
+-		bbr_init_pacing_rate_from_rtt(sk);
+-	if (bbr_full_bw_reached(sk) || rate > READ_ONCE(sk->sk_pacing_rate))
 +	bool force_update = unlikely(bbr->mode == BBR_STARTUP && tp->app_limited);
 +
- 	if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
- 		bbr_init_pacing_rate_from_rtt(sk);
--	if (bbr_full_bw_reached(sk) || rate > READ_ONCE(sk->sk_pacing_rate))
 +	if (bbr_full_bw_reached(sk) || rate > READ_ONCE(sk->sk_pacing_rate) || force_update) {
 +		if (unlikely(bbr->min_rtt_us <= 750)) {
 +			gain = gain > BBR_UNIT ? min(gain, BBR_UNIT * 5 / 4) : gain;
@@ -237,7 +299,23 @@
  }
  
  /* Return the number of segments BBR would like in a TSO/GSO skb, given a
-@@ -576,6 +587,7 @@
+@@ -561,10 +594,13 @@
+ 		/* Avoid pointless buffer overflows: pace at est. bw if we don't
+ 		 * need more speed (we're restarting from idle and app-limited).
+ 		 */
+-		if (bbr->mode == BBR_PROBE_BW)
++		if (bbr->mode == BBR_PROBE_BW) {
++			if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
++				bbr_init_pacing_rate_from_rtt(sk);
+ 			bbr_set_pacing_rate(sk, bbr_bw(sk), BBR_UNIT);
+-		else if (bbr->mode == BBR_PROBE_RTT)
++		} else if (bbr->mode == BBR_PROBE_RTT) {
+ 			bbr_check_probe_rtt_done(sk);
++		}
+ 	}
+ }
+ 
+@@ -582,6 +618,7 @@
  	struct bbr *bbr = inet_csk_ca(sk);
  	u32 bdp;
  	u64 w;
@@ -245,7 +323,7 @@
  
  	/* If we've never had a valid RTT sample, cap cwnd at the initial
  	 * default. This should only happen when the connection is not using TCP
-@@ -583,16 +595,36 @@
+@@ -589,16 +626,36 @@
  	 * ACKed so far. In this case, an RTO can cut cwnd to 1, in which
  	 * case we need to slow-start up toward something safe: initial cwnd.
  	 */
@@ -284,7 +362,7 @@
  	return bdp;
  }
  
-@@ -715,18 +747,27 @@
+@@ -721,18 +778,27 @@
  	/* Update cwnd and enable fast path if cwnd reaches target_cwnd. */
  	bbr->try_fast_path = 0;
  	if (bbr_full_bw_reached(sk)) { /* only cut cwnd if we filled the pipe */
@@ -314,7 +392,7 @@
  done:
  	tcp_snd_cwnd_set(tp, min(cwnd, tp->snd_cwnd_clamp));  /* global cap */
  	if (bbr->mode == BBR_PROBE_RTT)  /* drain queue, refresh min_rtt */
-@@ -945,10 +986,11 @@
+@@ -951,10 +1017,13 @@
  static void bbr_update_gains(struct sock *sk)
  {
  	struct bbr *bbr = inet_csk_ca(sk);
@@ -323,11 +401,22 @@
  	switch (bbr->mode) {
  	case BBR_STARTUP:
 -		bbr->pacing_gain = bbr_param(sk, startup_pacing_gain);
-+		bbr->pacing_gain = tp->app_limited ? bbr_param(sk, limited_pacing_gain) : bbr_param(sk, startup_pacing_gain);
++		bbr->pacing_gain = tp->app_limited ?
++			bbr_param(sk, limited_pacing_gain) :
++			bbr_param(sk, startup_pacing_gain)[bbr->low_rtt];
  		bbr->cwnd_gain	 = bbr_param(sk, startup_cwnd_gain);
  		break;
  	case BBR_DRAIN:
-@@ -1081,8 +1123,8 @@
+@@ -962,7 +1031,7 @@
+ 		bbr->cwnd_gain	 = bbr_param(sk, startup_cwnd_gain);  /* keep cwnd */
+ 		break;
+ 	case BBR_PROBE_BW:
+-		bbr->pacing_gain = bbr_pacing_gain[bbr->cycle_idx];
++		bbr->pacing_gain = bbr_pacing_gain[bbr->cycle_idx][bbr->low_rtt];
+ 		bbr->cwnd_gain	 = bbr_param(sk, cwnd_gain);
+ 		if (bbr_param(sk, bw_probe_cwnd_gain) &&
+ 		    bbr->cycle_idx == BBR_BW_PROBE_UP)
+@@ -1087,8 +1156,8 @@
  	/* See if we should use ECN sender logic for this connection. */
  	if (!bbr->ecn_eligible && bbr_can_use_ecn(sk) &&
  	    !!bbr_param(sk, ecn_factor) &&
@@ -338,3 +427,48 @@
  		bbr->ecn_eligible = 1;
  
  	/* Skip updating alpha only if not ECN-eligible and PLB is disabled. */
+@@ -2047,12 +2116,15 @@
+ 	struct tcp_sock *tp = tcp_sk(sk);
+ 	struct bbr *bbr = inet_csk_ca(sk);
+ 	struct bbr_context ctx = { 0 };
++	bool can_skip;
+ 	bool update_model = true;
+ 	u32 bw, round_delivered;
+ 	int ce_ratio = -1;
+ 
+ 	round_delivered = bbr_update_round_start(sk, rs, &ctx);
+ 	if (bbr->round_start) {
++		if (bbr->has_seen_rtt)
++			bbr_update_low_rtt(bbr, tp->srtt_us);
+ 		bbr->rounds_since_probe =
+ 			min_t(s32, bbr->rounds_since_probe + 1, 0xFF);
+ 		ce_ratio = bbr_update_ecn_alpha(sk);
+@@ -2063,12 +2135,16 @@
+ 	bbr_calculate_bw_sample(sk, rs, &ctx);
+ 	bbr_update_latest_delivery_signals(sk, rs, &ctx);
+ 
+-	if (bbr_run_fast_path(sk, &update_model, rs, &ctx))
+-		goto out;
+-
+-	if (update_model)
++	can_skip = bbr_run_fast_path(sk, &update_model, rs, &ctx);
++	if (!can_skip && update_model)
+ 		bbr_update_model(sk, rs, &ctx);
+ 
++	/* Even a fast-path ACK needs a control update on the first RTT. */
++	if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
++		bbr_init_pacing_rate_from_rtt(sk);
++	else if (can_skip)
++		goto out;
++
+ 	bbr_update_gains(sk);
+ 	bw = bbr_bw(sk);
+ 	bbr_set_pacing_rate(sk, bw, bbr->pacing_gain);
+@@ -2104,6 +2180,7 @@
+ 	bbr->min_rtt_stamp = tcp_jiffies32;
+ 
+ 	bbr->has_seen_rtt = 0;
++	bbr->low_rtt = 0;
+ 	bbr_init_pacing_rate_from_rtt(sk);
+ 
+ 	bbr->round_start = 0;
