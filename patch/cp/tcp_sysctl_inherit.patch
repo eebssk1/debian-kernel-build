@@ -1,0 +1,166 @@
+Subject: [PATCH] net: seed new network namespaces with host transport tuning
+
+Let containers start with the host's transport tuning without having to
+replay sysctls in each runtime. Read selected scalars from init_net, not
+the creator's netns. Each read is independent; later changes stay local.
+
+Keep boot defaults, hash-derived limits, security policy, keys and runtime
+state local. Leave TCP buffer copying and congestion control references
+to their existing initialization paths.
+
+--- a/net/core/net_namespace.c
++++ b/net/core/net_namespace.c
+@@ -394,11 +394,18 @@ EXPORT_SYMBOL_GPL(get_net_ns_by_id);
+ 
+ static __net_init void preinit_net_sysctl(struct net *net)
+ {
+-	net->core.sysctl_somaxconn = SOMAXCONN;
+-	/* Limits per socket sk_omem_alloc usage.
+-	 * TCP zerocopy regular usage needs 128 KB.
+-	 */
+-	net->core.sysctl_optmem_max = 128 * 1024;
++	if (net_eq(net, &init_net)) {
++		net->core.sysctl_somaxconn = SOMAXCONN;
++		/* Limits per socket sk_omem_alloc usage.
++		 * TCP zerocopy regular usage needs 128 KB.
++		 */
++		net->core.sysctl_optmem_max = 128 * 1024;
++	} else {
++		net->core.sysctl_somaxconn =
++			READ_ONCE(init_net.core.sysctl_somaxconn);
++		net->core.sysctl_optmem_max =
++			READ_ONCE(init_net.core.sysctl_optmem_max);
++	}
+ 	net->core.sysctl_txrehash = SOCK_TXREHASH_ENABLED;
+ 	net->core.sysctl_tstamp_allow_data = 1;
+ 	net->core.sysctl_txq_reselection = msecs_to_jiffies(1000);
+--- a/net/ipv4/ip_fragment.c
++++ b/net/ipv4/ip_fragment.c
+@@ -683,7 +683,12 @@ static int __net_init ipv4_frags_init_net(struct net *net)
+ 	 */
+ 	net->ipv4.fqdir->timeout = IP_FRAG_TIME;
+ 
+-	net->ipv4.fqdir->max_dist = 64;
++	/* The pernet operations run for init_net first. */
++	if (net_eq(net, &init_net))
++		net->ipv4.fqdir->max_dist = 64;
++	else
++		net->ipv4.fqdir->max_dist =
++			READ_ONCE(init_net.ipv4.fqdir->max_dist);
+ 
+ 	res = ip4_frags_ns_ctl_register(net);
+ 	if (res < 0)
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -3489,6 +3489,81 @@ static void __net_init tcp_set_hashinfo(struct net *net)
+ 	net->ipv4.sysctl_max_syn_backlog = max(274U, ehash_entries / 92);
+ }
+ 
++/* Only inherit scalar tunables, never keys, counters or hash sizing. */
++static void __net_init tcp_inherit_sysctls(struct netns_ipv4 *dst)
++{
++#define TCP_INHERIT_SYSCTL(field) dst->field = READ_ONCE(init_net.ipv4.field)
++	TCP_INHERIT_SYSCTL(sysctl_tcp_ecn);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_ecn_option);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_ecn_option_beacon);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_ecn_fallback);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_mtu_probing);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_base_mss);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_min_snd_mss);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_mtu_probe_floor);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_probe_threshold);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_probe_interval);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_keepalive_time);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_keepalive_probes);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_keepalive_intvl);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_syn_retries);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_synack_retries);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_syn_linear_timeouts);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_retries1);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_retries2);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_orphan_retries);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_thin_linear_timeouts);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_rto_min_us);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_rto_max_ms);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_fin_timeout);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_tw_reuse);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_tw_reuse_delay);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_fastopen);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_fastopen_blackhole_timeout);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_sack);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_dsack);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_early_retrans);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_recovery);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_reordering);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_max_reordering);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_frto);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_retrans_collapse);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_slow_start_after_idle);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_nometrics_save);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_no_ssthresh_metrics_save);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_window_scaling);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_app_win);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_moderate_rcvbuf);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_rcvbuf_low_rtt);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_shrink_window);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_collapse_max_bytes);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_comp_sack_delay_ns);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_comp_sack_slack_ns);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_comp_sack_nr);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_comp_sack_rtt_percent);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_backlog_ack_defer);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_pingpong_thresh);
++
++	TCP_INHERIT_SYSCTL(sysctl_tcp_notsent_lowat);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_limit_output_bytes);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_autocorking);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_tso_win_divisor);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_min_tso_segs);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_tso_rtt_log);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_min_rtt_wlen);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_pacing_ss_ratio);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_pacing_ca_ratio);
++	TCP_INHERIT_SYSCTL(sysctl_tcp_reflect_tos);
++#undef TCP_INHERIT_SYSCTL
++}
++
+ static int __net_init tcp_sk_init(struct net *net)
+ {
+ 	net->ipv4.sysctl_tcp_ecn = TCP_ECN_IN_ECN_OUT_NOECN;
+@@ -3596,6 +3671,9 @@ static int __net_init tcp_sk_init(struct net *net)
+ 	net->ipv4.sysctl_tcp_rto_min_us = jiffies_to_usecs(TCP_RTO_MIN);
+ 	net->ipv4.sysctl_tcp_rto_max_ms = TCP_RTO_MAX_SEC * MSEC_PER_SEC;
+ 
++	if (!net_eq(net, &init_net))
++		tcp_inherit_sysctls(&net->ipv4);
++
+ 	return 0;
+ }
+ 
+--- a/net/ipv4/udp.c
++++ b/net/ipv4/udp.c
+@@ -3774,8 +3774,15 @@ EXPORT_SYMBOL(udp_flow_hashrnd);
+ 
+ static void __net_init udp_sysctl_init(struct net *net)
+ {
+-	net->ipv4.sysctl_udp_rmem_min = PAGE_SIZE;
+-	net->ipv4.sysctl_udp_wmem_min = PAGE_SIZE;
++	if (net_eq(net, &init_net)) {
++		net->ipv4.sysctl_udp_rmem_min = PAGE_SIZE;
++		net->ipv4.sysctl_udp_wmem_min = PAGE_SIZE;
++	} else {
++		net->ipv4.sysctl_udp_rmem_min =
++			READ_ONCE(init_net.ipv4.sysctl_udp_rmem_min);
++		net->ipv4.sysctl_udp_wmem_min =
++			READ_ONCE(init_net.ipv4.sysctl_udp_wmem_min);
++	}
+ 
+ #ifdef CONFIG_NET_L3_MASTER_DEV
+ 	net->ipv4.sysctl_udp_l3mdev_accept = 0;
