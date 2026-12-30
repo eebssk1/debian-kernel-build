@@ -1,13 +1,44 @@
---- a/Makefile	2024-05-30 13:59:45.965893044 +0000
-+++ b/Makefile	2024-05-30 14:00:04.590477704 +0000
-@@ -969,8 +969,8 @@
- KBUILD_RUSTFLAGS += $(rustflags64-y)
- 
+--- a/Makefile
++++ b/Makefile
+@@ -937,6 +937,39 @@
  ifdef CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE
 -KBUILD_CFLAGS += -O2
 -KBUILD_RUSTFLAGS += -Copt-level=2
 +KBUILD_CFLAGS += -O3
 +KBUILD_RUSTFLAGS += -Copt-level=3
++ifdef CONFIG_CC_IS_CLANG
++perf-groups := regalloc knowledge flatten polly polly-tuning
++perf-regalloc := -regalloc-eviction-max-interference-cutoff=7
++perf-knowledge := -enable-knowledge-retention=true
++perf-flatten := -enable-loop-flatten=true
++perf-polly := -polly
++perf-polly-tuning := -polly-invariant-load-hoisting -polly-run-inliner -polly-run-dce
++
++# Probe ordinary options in one batch per tool, then individually on failure.
++perf-opts := $(foreach g,$(perf-groups),$(perf-$(g)))
++perf-cflags := $(or $(call cc-option,$(addprefix -mllvm ,$(perf-opts))),\
++	$(foreach opt,$(perf-opts),$(call cc-option,-mllvm $(opt))))
++KBUILD_CFLAGS += $(perf-cflags)
++
++# An empty input may not exercise the register allocator. Probe each backend separately.
++perf-advisor := -regalloc-enable-advisor=release
++perf-compile-fn := printf '%s\n' 'int f(int x) { return x + 1; }' | \
++	$(CC) $(KBUILD_CPPFLAGS) $(KBUILD_CFLAGS) -Werror -x c -c - -o "$$TMP"
++KBUILD_CFLAGS += $(call try-run,$(perf-compile-fn) -mllvm $(perf-advisor),-mllvm $(perf-advisor))
++
++ifdef CONFIG_LD_IS_LLD
++ifdef CONFIG_LTO_CLANG
++# Give ld-option an input so LLD parses --mllvm even with -v.
++perf-ld-option = $(filter --mllvm=%,$(call ld-option,-r /dev/null -o /dev/null $(1)))
++perf-ldflags := $(addprefix --mllvm=,$(filter-out -mllvm,$(perf-cflags)))
++KBUILD_LDFLAGS += $(or $(call perf-ld-option,$(perf-ldflags)),\
++	$(foreach opt,$(perf-ldflags),$(call perf-ld-option,$(opt))))
++KBUILD_LDFLAGS += $(call try-run,$(perf-compile-fn) -flto && \
++	$(LD) -r --fatal-warnings --mllvm=$(perf-advisor) "$$TMP" -o "$$TMP.o",\
++	--mllvm=$(perf-advisor))
++endif # CONFIG_LTO_CLANG
++endif # CONFIG_LD_IS_LLD
++endif # CONFIG_CC_IS_CLANG
  else ifdef CONFIG_CC_OPTIMIZE_FOR_SIZE
  KBUILD_CFLAGS += -Os
  KBUILD_RUSTFLAGS += -Copt-level=s
