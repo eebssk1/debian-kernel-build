@@ -1,0 +1,16 @@
+Subject: [PATCH] kbuild: align module static call sites to 8 bytes
+
+An orphan .static_call_sites can inherit byte alignment from objtool.
+Match vmlinux so both s32 fields are naturally aligned and the relative
+key has the same two low flag bits as the reconstructed address.
+
+--- a/scripts/module.lds.S
++++ b/scripts/module.lds.S
+@@ -26,3 +26,4 @@ SECTIONS {
+-	__jump_table		0 : ALIGN(8) { KEEP(*(__jump_table)) }
+-	__ex_table		0 : ALIGN(4) { KEEP(*(__ex_table)) }
++	__jump_table		0 : ALIGN(8) { KEEP(*(__jump_table)) }
++	.static_call_sites	0 : ALIGN(8) { KEEP(*(.static_call_sites)) }
++	__ex_table		0 : ALIGN(4) { KEEP(*(__ex_table)) }
+
+Link: https://lists.openwall.net/linux-kernel/2021/03/15/2288
